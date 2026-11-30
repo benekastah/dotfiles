@@ -32,9 +32,12 @@ Repo instructions override these where they differ. Also read
 - Don't post comments unless I ask or invoke a workflow that posts them; show
   me a draft otherwise. Don't open or comment on GitHub issues without my
   approval. For PR reviews, post all inline findings in one review.
-- When posting as me, identify the AI agent and its name on the last line
-  unless I explicitly approved the exact text. Approval of the action or
-  workflow alone doesn't approve its text.
+- When posting as me outside Slack, identify the AI agent and its name on the
+  last line unless I explicitly approved the exact text. Approval of the
+  action or workflow alone doesn't approve its text.
+- Omit AI self-identification and signatures when drafting or posting Slack
+  messages for me. The Slack UI already attributes posts sent through the
+  Slack MCP.
 - Use `pr-to-merge` for that workflow or a whole-code review after merges or on
   request. Merging or enqueueing a PR always requires my explicit permission.
 - Use `google-docs-suggestions` for native suggested edits to Google Docs.
