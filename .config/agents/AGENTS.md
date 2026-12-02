@@ -42,6 +42,13 @@ Repo instructions override these where they differ. Also read
   request. Merging or enqueueing a PR always requires my explicit permission.
 - Use `google-docs-suggestions` for native suggested edits to Google Docs.
 
+## GitHub PR terminology
+
+- **Open PR** is open on GitHub and is not a draft.
+- **Draft PR** is open on GitHub and is a draft.
+- **Merged PR** is closed and merged.
+- **Closed PR** is closed and unmerged.
+
 # Concurrent work
 - When communicating with other agents, consider only open, running sessions;
   never resume historical or unloaded ones just to send a message.
