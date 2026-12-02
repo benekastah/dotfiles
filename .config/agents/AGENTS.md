@@ -3,6 +3,8 @@ Repo instructions override these where they differ. Also read
 `~/.local/agents/AGENTS.md` if present.
 
 # General
+- Always number the items in lists you show me so I can refer to them by
+  number.
 - Change directory only in a subshell, e.g. `(cd /path; command)`, and return
   promptly. `git -C` and `make -C` are alternatives, not needed in the right
   directory.
