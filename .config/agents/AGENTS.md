@@ -3,6 +3,7 @@ Repo instructions override these where they differ. Also read
 `~/.local/agents/AGENTS.md` if present.
 
 # General
+- Ask me before using `osascript` or any form of desktop automation.
 - Always number the items in lists you show me so I can refer to them by
   number.
 - Change directory only in a subshell, e.g. `(cd /path; command)`, and return
