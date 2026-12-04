@@ -1,0 +1,1 @@
+format = '$directory$git_branch$gcloud$cmd_duration$line_break$jobs$character'
