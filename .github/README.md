@@ -56,6 +56,28 @@ you use. After either shared or local agent instructions change, the hook asks
 the session to reread them; a pre-tool check stops the pending call first.
 Review and trust the hooks in the agent's hook settings when required.
 
+### Running agents as another user
+
+`agent-user` runs Claude Code or Codex as a separate `agent` user that can't read my keys,
+tokens or history, only the directories I share with it:
+
+```sh
+sudo ~/bin/agent-user setup          # once per machine
+agent-user share ~/Documents/code    # read-write; --ro for read-only
+agent-user run claude                # in a shared directory
+agent-user shares                    # what's shared
+agent-user check                     # verify the lockdown
+```
+
+Setup makes my home private (mode 700), lets me sudo to the agent without a password, gives
+it my git identity and its own SSH key, and shares `~/.config/agents`, `~/.local/agents` and
+`~/bin` read-only. Shares are ACL entries, so the permissions themselves are the record. To
+reach a share, the agent passes through the folders above it, so it can open, by name,
+anything in them that everyone may read: `check` lists those, to `chmod o-rwx` if private.
+`run` passes the variables in `~/.local/agents/env` (`KEY=value` lines) to the agent. Tools
+installed in my home (like `~/.local/bin`) need installing for the agent too. Its tests are
+in `.config/agents/tests`.
+
 ## GitHub repositories
 
 `setup-github-repo [OWNER/REPO]` (in `bin/`) sets a repository up the way I like it:

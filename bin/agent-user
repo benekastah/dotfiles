@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Run coding agents as a separate, locked-down user that can reach only what you share.
+
+  sudo ~/bin/agent-user setup     create the agent user (once per machine)
+  agent-user share [--ro] DIR     let the agent read and write DIR (only read, with --ro)
+  agent-user unshare DIR          take that access back
+  agent-user shares               list what's shared, read from the permissions themselves
+  agent-user run claude|codex ... start a tool as the agent, in the current directory
+  agent-user check                verify the agent can reach what's shared and nothing secret
+
+Shares are ACL entries for the agent (and, on read-write shares, inheritable ones for you, so
+you can change what it creates). Each folder between your home and a share gets an entry that
+lets the agent pass through but not list it, which is the trail `shares` follows. Variables in
+~/.local/agents/env (KEY=value lines) are passed to the agent by `run`. Passing through a folder
+lets the agent open, by name, anything in it that everyone may read; `check` lists those.
+"""
+import argparse
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MACOS = sys.platform == 'darwin'
+ENV_FILE = Path.home() / '.local/agents/env'
+SUDOERS = Path('/etc/sudoers.d/agent-user')
+
+# macOS ACL permissions. Directories and files show different names for the same bits.
+MAC_RW = 'read,write,append,execute,delete,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity'
+MAC_RO = 'read,execute,readattr,readextattr,readsecurity'
+MAC_INHERIT = 'file_inherit,directory_inherit'
+
+
+def run(*args, **kwargs):
+    kwargs.setdefault('check', True)
+    return subprocess.run([str(a) for a in args], **kwargs)
+
+
+def fail(message):
+    sys.exit(f'agent-user: {message}')
+
+
+# Reading and writing ACLs
+
+def access(path, agent):
+    """The agent's own ACL entry on path: 'rw', 'ro', 'traverse' or None."""
+    if MACOS:
+        out = run('/bin/ls', '-led', path, capture_output=True, text=True).stdout
+        perms = set()
+        for match in re.finditer(rf'^\s*\d+: user:{re.escape(agent)} (?:inherited )?allow (\S+)', out, re.M):
+            perms.update(match.group(1).split(','))
+        if perms & {'write', 'add_file'}:
+            return 'rw'
+        if perms & {'read', 'list'}:
+            return 'ro'
+        if perms & {'execute', 'search'}:
+            return 'traverse'
+        return None
+    out = run('getfacl', '-cp', path, capture_output=True, text=True).stdout
+    match = re.search(rf'^user:{re.escape(agent)}:(\S+)', out, re.M)
+    if not match:
+        return None
+    perms = match.group(1)
+    return 'rw' if 'w' in perms else 'ro' if 'r' in perms else 'traverse' if 'x' in perms else None
+
+
+def mac_find_chmod(root, kind, *chmod_args):
+    """chmod everything under root (not root itself) of one kind ('d' or 'f'), not following links."""
+    run('find', root, '-mindepth', '1', '-type', kind, '-exec', '/bin/chmod', *chmod_args, '{}', '+',
+        check=False, stderr=subprocess.DEVNULL)
+
+
+def grant(root, agent, owner, mode):
+    if MACOS:
+        perms = MAC_RW if mode == 'rw' else MAC_RO
+        entries = [f'user:{agent} allow {perms}']
+        if mode == 'rw':
+            entries.append(f'user:{owner} allow {MAC_RW}')  # so you can change what the agent creates
+        for entry in entries:
+            run('/bin/chmod', '+a', f'{entry},{MAC_INHERIT}', root)
+            mac_find_chmod(root, 'd', '+ai', f'{entry},{MAC_INHERIT}')
+        mac_find_chmod(root, 'f', '+ai', entries[0])
+    else:
+        perms = 'rwX' if mode == 'rw' else 'rX'
+        defaults = f'd:u:{agent}:{perms}' + (f',d:u:{owner}:rwX' if mode == 'rw' else '')
+        run('setfacl', '-R', '-m', f'u:{agent}:{perms}', root)
+        run('find', root, '-type', 'd', '-exec', 'setfacl', '-m', defaults, '{}', '+')
+
+
+def revoke(root, agent, owner):
+    if MACOS:
+        for perms in (MAC_RW, MAC_RO):
+            entry = f'user:{agent} allow {perms}'
+            run('/bin/chmod', '-a', f'{entry},{MAC_INHERIT}', root, check=False, stderr=subprocess.DEVNULL)
+            mac_find_chmod(root, 'd', '-a', f'{entry},{MAC_INHERIT}')
+            mac_find_chmod(root, 'f', '-a', entry)
+        owner_entry = f'user:{owner} allow {MAC_RW},{MAC_INHERIT}'
+        run('/bin/chmod', '-a', owner_entry, root, check=False, stderr=subprocess.DEVNULL)
+        mac_find_chmod(root, 'd', '-a', owner_entry)
+    else:
+        run('setfacl', '-R', '-x', f'u:{agent}', root, check=False, stderr=subprocess.DEVNULL)
+        run('find', root, '-type', 'd', '-exec', 'setfacl', '-x', f'd:u:{agent},d:u:{owner}', '{}', '+',
+            check=False, stderr=subprocess.DEVNULL)
+
+
+def set_traverse(path, agent, on):
+    if MACOS:
+        run('/bin/chmod', '+a' if on else '-a', f'user:{agent} allow search', path)
+    elif on:
+        run('setfacl', '-m', f'u:{agent}:x', path)
+    else:
+        run('setfacl', '-x', f'u:{agent}', path)
+
+
+def walk(start, agent):
+    """Follow the agent's pass-through entries down from start, yielding (entry, access) for
+    everything in each folder passed through; access is None for anything but a directory."""
+    pending = [Path(start)]
+    while pending:
+        here = pending.pop()
+        try:
+            entries = sorted(os.scandir(here), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            kind = access(entry.path, agent) if entry.is_dir(follow_symlinks=False) else None
+            if kind == 'traverse':
+                pending.append(Path(entry.path))
+            yield entry, kind
+
+
+def find_shares(start, agent):
+    """Yield (dir, 'rw'|'ro') for each share below start."""
+    for entry, kind in walk(start, agent):
+        if kind in ('rw', 'ro'):
+            yield Path(entry.path), kind
+
+
+def exposed(home, agent):
+    """What the agent can open by name: things everyone may read in the folders it passes through."""
+    if access(home, agent) != 'traverse':
+        return
+    for entry, kind in walk(home, agent):
+        if kind is None and not entry.is_symlink():
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if entry.stat(follow_symlinks=False).st_mode & (stat.S_IXOTH if is_dir else stat.S_IROTH):
+                yield Path(entry.path)
+
+
+# Commands
+
+def share_target(directory, agent):
+    path = Path(directory).resolve()
+    home = Path.home().resolve()
+    if not path.is_dir():
+        fail(f'not a directory: {path}')
+    if path == home or home not in path.parents:
+        fail(f'only directories inside {home} can be shared')
+    for parent in path.parents:
+        if parent == home:
+            break
+        if access(parent, agent) in ('rw', 'ro'):
+            fail(f'{path} is inside the share {parent}')
+    return path, home
+
+
+def cmd_share(args):
+    path, home = share_target(args.dir, args.agent)
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    for parent in path.parents:
+        if parent == home.parent:
+            break
+        if access(parent, args.agent) is None:
+            set_traverse(parent, args.agent, True)
+    for inner, kind in find_shares(path, args.agent):
+        print(f'Replacing the share {inner} ({kind}) with this one')
+    revoke(path, args.agent, owner)
+    grant(path, args.agent, owner, 'ro' if args.ro else 'rw')
+    print(f"Shared {path} ({'read-only' if args.ro else 'read-write'})")
+
+
+def cmd_unshare(args):
+    path, home = share_target(args.dir, args.agent)
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    if access(path, args.agent) not in ('rw', 'ro'):
+        fail(f'{path} is not shared')
+    revoke(path, args.agent, owner)
+    # Close the pass-through trail above it wherever no other share still needs it.
+    for parent in path.parents:
+        if parent == home.parent:
+            break
+        if access(parent, args.agent) == 'traverse' and next(find_shares(parent, args.agent), None) is None:
+            set_traverse(parent, args.agent, False)
+    print(f'Unshared {path}')
+
+
+def cmd_shares(args):
+    home = Path.home()
+    for path, kind in sorted(find_shares(home, args.agent)):
+        print(f'{kind}  {path}')
+
+
+def read_env_file(path):
+    """KEY=value lines; blank lines and # comments are skipped, and one pair of quotes is removed."""
+    values = {}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except FileNotFoundError:
+        return values
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        key, sep, value = line.removeprefix('export ').partition('=')
+        key = key.strip()
+        if not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            fail(f'{path}:{number}: expected KEY=value')
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def agent_path(agent_home, owner_home):
+    brew = os.environ.get('HOMEBREW_PREFIX')
+    dirs = [f'{agent_home}/.local/bin', f'{agent_home}/bin', f'{owner_home}/bin']
+    if brew:
+        dirs += [f'{brew}/bin', f'{brew}/sbin']
+    return ':'.join(dirs + ['/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])
+
+
+def run_command(agent, agent_home, owner_home, env_names, command):
+    """The sudo command line for `run`. Values stay in the environment, never in argv, where
+    other users could read them in ps."""
+    keep = ['TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'LC_CTYPE'] + list(env_names)
+    return ['sudo', '-n', '-u', agent, '-H', f'--preserve-env={",".join(keep)}', '--',
+            '/usr/bin/env', '-u', 'SSH_AUTH_SOCK', f'PATH={agent_path(agent_home, owner_home)}'] + list(command)
+
+
+def agent_can(agent, test, path):
+    return run('sudo', '-n', '-u', agent, 'test', test, path, check=False,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def cmd_run(args):
+    if not args.command:
+        fail('give a command to run, e.g. agent-user run claude')
+    agent_home = pwd.getpwnam(args.agent).pw_dir
+    cwd = os.getcwd()
+    if not agent_can(args.agent, '-r', cwd):
+        fail(f'{args.agent} cannot read {cwd}; share it with: agent-user share {cwd}')
+    values = read_env_file(ENV_FILE)
+    os.environ.update(values)
+    command = run_command(args.agent, agent_home, Path.home(), values, args.command)
+    os.execvp(command[0], command)
+
+
+def cmd_check(args):
+    agent = args.agent
+    home = Path.home()
+    failures = 0
+
+    def report(ok, message):
+        nonlocal failures
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}  {message}")
+
+    try:
+        pwd.getpwnam(agent)
+    except KeyError:
+        fail(f'no user {agent}; run: sudo ~/bin/agent-user setup')
+    if run('sudo', '-n', '-u', agent, 'true', check=False, capture_output=True).returncode:
+        fail(f'cannot sudo to {agent} without a password; run: sudo ~/bin/agent-user setup')
+    groups = run('id', '-Gn', agent, capture_output=True, text=True).stdout.split()
+    privileged = sorted(set(groups) & {'admin', 'wheel', 'sudo', 'root'})
+    report(not privileged, f"{agent} is in no admin group{': ' + ', '.join(privileged) if privileged else ''}")
+    report(not home.stat().st_mode & 0o077, f'{home} is private to you (mode 700)')
+    report(not agent_can(agent, '-w', home), f'{agent} cannot write {home}')
+    secrets = ['.ssh', '.gnupg', '.aws', '.kube/config', '.config/gh/hosts.yml', '.config/gcloud',
+               '.docker/config.json', '.npmrc', '.netrc', '.pypirc', '.cargo/credentials.toml',
+               '.claude.json', '.codex/auth.json', '.zsh_history', '.local/share/fish/fish_history',
+               'Library/Keychains']
+    for name in secrets:
+        path = home / name
+        if path.exists():
+            readable = run('sudo', '-n', '-u', agent, 'cat' if path.is_file() else 'ls', path,
+                           check=False, capture_output=True).returncode == 0
+            report(not readable, f'{agent} cannot read {path}')
+    shares = list(find_shares(home, agent))
+    report(bool(shares), f'{len(shares)} shares')
+    for path, kind in shares:
+        # Listing, not just access(2), so macOS privacy protection (TCC) shows up too.
+        listed = run('sudo', '-n', '-u', agent, 'ls', path, check=False, capture_output=True).returncode == 0
+        writable = agent_can(agent, '-w', path)
+        report(listed and writable == (kind == 'rw'), f"{agent} can {'read and write' if kind == 'rw' else 'only read'} {path}")
+    reachable = [str(p.relative_to(home)) for p in exposed(home, agent)]
+    if reachable:
+        print(f"note  {agent} can open these by name, since everyone may read them "
+              f"(chmod o-rwx what's private): {' '.join(reachable)}")
+    for tool in ('claude', 'codex', 'git-stack'):
+        found = run('sudo', '-n', '-u', agent, '-H', '/usr/bin/env',
+                    f'PATH={agent_path(pwd.getpwnam(agent).pw_dir, home)}', 'sh', '-c', f'command -v {tool}',
+                    check=False, capture_output=True).returncode == 0
+        print(f"{'ok  ' if found else 'note'}  {tool} {'is' if found else 'is not'} installed for {agent}")
+    sys.exit(1 if failures else 0)
+
+
+# Setup, as root
+
+def free_macos_id():
+    used = set()
+    for kind, key in (('/Users', 'UniqueID'), ('/Groups', 'PrimaryGroupID')):
+        out = run('dscl', '.', '-list', kind, key, capture_output=True, text=True).stdout
+        used.update(int(line.split()[-1]) for line in out.splitlines() if line.split()[-1].lstrip('-').isdigit())
+    for candidate in range(499, 399, -1):  # below 500, so macOS treats it as a service account
+        if candidate not in used:
+            return candidate
+    fail('no free user ID between 400 and 499')
+
+
+def create_user(agent):
+    try:
+        return pwd.getpwnam(agent)
+    except KeyError:
+        pass
+    if MACOS:
+        uid = free_macos_id()
+        group = f'/Groups/{agent}'
+        for key, value in (('PrimaryGroupID', uid), ('RealName', 'Coding agent'), ('Password', '*')):
+            run('dscl', '.', '-create', group, key, value)
+        user = f'/Users/{agent}'
+        for key, value in (('UniqueID', uid), ('PrimaryGroupID', uid), ('RealName', 'Coding agent'),
+                           ('UserShell', '/bin/zsh'), ('NFSHomeDirectory', user), ('Password', '*'),
+                           ('IsHidden', 1)):
+            run('dscl', '.', '-create', user, key, value)
+        run('createhomedir', '-c', '-u', agent, stdout=subprocess.DEVNULL)
+    else:
+        run('useradd', '--create-home', '--user-group', '--shell', '/bin/bash', agent)
+    print(f'Created user {agent}')
+    return pwd.getpwnam(agent)
+
+
+def install_sudoers(owner, agent):
+    text = f'# Written by agent-user setup: {owner} may run anything as {agent}, who has no rights of its own.\n' \
+           f'{owner} ALL=({agent}) NOPASSWD: ALL\n'
+    with tempfile.NamedTemporaryFile('w', delete=False) as f:
+        f.write(text)
+    try:
+        run('visudo', '-cqf', f.name)
+        os.chmod(f.name, 0o440)
+        shutil.move(f.name, SUDOERS)
+    finally:
+        if os.path.exists(f.name):
+            os.unlink(f.name)
+
+
+def write_as(user, path, text, mode=0o644):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.chmod(path, mode)
+    os.chown(path, user.pw_uid, user.pw_gid)
+
+
+def as_user(user, *args, **kwargs):
+    return run('sudo', '-u', user, '-H', *args, **kwargs)
+
+
+def cmd_setup(args):
+    if os.geteuid() != 0 or not os.environ.get('SUDO_USER'):
+        fail('run setup with sudo: sudo ~/bin/agent-user setup')
+    owner = pwd.getpwnam(os.environ['SUDO_USER'])
+    owner_home = Path(owner.pw_dir)
+    me = Path(__file__).resolve()
+    user = create_user(args.agent)
+    home = Path(user.pw_dir)
+    os.chmod(home, 0o700)
+    os.chmod(owner_home, 0o700)  # other local users, the agent among them, can't look inside
+    install_sudoers(owner.pw_name, args.agent)
+
+    # Your agent instructions, skills and scripts, read-only, at the paths agents expect.
+    for shared in ('.config/agents', '.local/agents', 'bin'):
+        (owner_home / shared).mkdir(parents=True, exist_ok=True)
+        as_user(owner.pw_name, me, '--agent', args.agent, 'share', '--ro', owner_home / shared)
+    for link in ('.config/agents', '.local/agents'):
+        target = home / link
+        if not target.is_symlink() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(owner_home / link)
+            run('chown', '-h', f'{user.pw_uid}:{user.pw_gid}', target)
+    for parent in ('.config', '.local'):
+        os.chown(home / parent, user.pw_uid, user.pw_gid)
+    claude_md = home / '.claude/CLAUDE.md'
+    if not claude_md.exists() and (owner_home / '.claude/CLAUDE.md').exists():
+        write_as(user, claude_md, (owner_home / '.claude/CLAUDE.md').read_text())
+    codex_md = home / '.codex/AGENTS.md'
+    if not codex_md.is_symlink():
+        codex_md.parent.mkdir(parents=True, exist_ok=True)
+        codex_md.symlink_to('../.config/agents/AGENTS.md')
+        run('chown', '-hR', f'{user.pw_uid}:{user.pw_gid}', codex_md.parent)
+    (home / '.claude').mkdir(exist_ok=True)
+    run('chown', '-R', f'{user.pw_uid}:{user.pw_gid}', home / '.claude')
+
+    # Your git identity; the agent's commits carry co-author lines. Your repos are owned by
+    # you, which git refuses to work in unless told it's safe.
+    gitconfig = home / '.gitconfig'
+    if not gitconfig.exists():
+        lines = ['[safe]', '\tdirectory = *']
+        name = as_user(owner.pw_name, 'git', 'config', '--global', '--get', 'user.name',
+                       capture_output=True, text=True, check=False).stdout.strip()
+        email = as_user(owner.pw_name, 'git', 'config', '--global', '--get', 'user.email',
+                        capture_output=True, text=True, check=False).stdout.strip()
+        if name and email:
+            lines += ['[user]', f'\tname = {name}', f'\temail = {email}']
+        write_as(user, gitconfig, '\n'.join(lines) + '\n')
+
+    # Its own SSH key, under your host settings.
+    ssh = home / '.ssh'
+    ssh.mkdir(mode=0o700, exist_ok=True)
+    os.chown(ssh, user.pw_uid, user.pw_gid)
+    if (owner_home / '.ssh/config').exists() and not (ssh / 'config').exists():
+        write_as(user, ssh / 'config', (owner_home / '.ssh/config').read_text(), 0o600)
+    key = ssh / 'id_ed25519'
+    if not key.exists():
+        as_user(args.agent, 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'{args.agent}@{os.uname().nodename}',
+                '-f', key)
+
+    agent_env = ['/usr/bin/env', f'PATH={agent_path(home, owner_home)}']
+    as_user(args.agent, *agent_env, owner_home / 'bin/install-shared-skills', stdout=subprocess.DEVNULL)
+    as_user(args.agent, *agent_env, 'python3', owner_home / 'bin/install-shared-hooks', stdout=subprocess.DEVNULL)
+
+    print(f"""
+Set up {args.agent}. Next:
+  1. Add its SSH key to GitHub (Settings > SSH keys) so it can push:
+     {(ssh / 'id_ed25519.pub').read_text().strip()}
+  2. Share your code: agent-user share ~/Documents/code
+  3. Log in to each tool once as the agent: agent-user run claude, agent-user run codex
+  4. Check the lockdown: agent-user check""")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--agent', default=os.environ.get('AGENT_USER', 'agent'),
+                        help='the agent user (default: $AGENT_USER or "agent")')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('setup', help='create and configure the agent user (with sudo)').set_defaults(func=cmd_setup)
+    p = sub.add_parser('share', help='give the agent access to a directory')
+    p.add_argument('--ro', action='store_true', help='read-only')
+    p.add_argument('dir')
+    p.set_defaults(func=cmd_share)
+    p = sub.add_parser('unshare', help="remove the agent's access to a directory")
+    p.add_argument('dir')
+    p.set_defaults(func=cmd_unshare)
+    sub.add_parser('shares', help='list shared directories').set_defaults(func=cmd_shares)
+    p = sub.add_parser('run', help='run a command as the agent in the current directory')
+    p.add_argument('command', nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_run)
+    sub.add_parser('check', help='verify the lockdown').set_defaults(func=cmd_check)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == '__main__':
+    main()
