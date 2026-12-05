@@ -56,8 +56,9 @@ description: Review an existing change, fix findings and repeat until the review
 
 With `--into <target>` (or `-i <target>`), the follow-up in step 6 is to merge
 the change into `<target>` and push `<target>`, e.g. `review-loop --into main`.
-Invoking it this way authorizes that push, and merging the branch's PR if it
-targets `<target>`; nothing else.
+Invoking it this way authorizes that push, merging the branch's PR if it
+targets `<target>`, and deleting the branch's remote copy once it has landed;
+nothing else.
 
 1. If `<target>` belongs to another agent's line of work (someone else's
    branch, or a PR that isn't yours), stop and ask.
@@ -77,3 +78,8 @@ targets `<target>`; nothing else.
 5. With git stack, move the branch's dependents, and those of `<target>` if
    tracked, onto the updated `<target>`. Remove the worktree you created for
    the branch, keeping the branch.
+6. If the branch has a remote copy, delete it (`git push origin --delete
+   <branch>`) once `origin/<target>` contains its tip, since landing by
+   fast-forward doesn't trigger the host's delete-on-merge. Leave it if it is
+   another agent's branch, or the base or head of an open PR other than one
+   this merge closed.
