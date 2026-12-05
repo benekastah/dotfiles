@@ -32,6 +32,9 @@ if status is-interactive
     alias ll 'ls -alF'
     alias la 'ls -A'
 
+    if type -q starship
+        starship init fish | source
+    end
     if type -q fzf
         fzf --fish | source
     end
