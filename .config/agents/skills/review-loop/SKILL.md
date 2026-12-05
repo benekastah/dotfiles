@@ -1,6 +1,6 @@
 ---
 name: review-loop
-description: Review an existing change, fix findings and repeat until the review is clean, then carry out any requested follow-up.
+description: Review an existing change, fix findings and repeat until the review is clean, then carry out any requested follow-up. `review-loop --into <branch>` (`-i`) also merges the change into that branch and pushes it.
 ---
 
 # Review and fix
@@ -51,3 +51,29 @@ description: Review an existing change, fix findings and repeat until the review
    merging, satisfy any applicable CI gate on the updated revision. Follow applicable
    instructions and authorization requirements. If no follow-up applies,
    report the result without inventing one.
+
+## `review-loop --into <target>`
+
+With `--into <target>` (or `-i <target>`), the follow-up in step 6 is to merge
+the change into `<target>` and push `<target>`, e.g. `review-loop --into main`.
+Invoking it this way authorizes that push, and merging the branch's PR if it
+targets `<target>`; nothing else.
+
+1. If `<target>` belongs to another agent's line of work (someone else's
+   branch, or a PR that isn't yours), stop and ask.
+2. Fetch, then bring the branch up to date with `origin/<target>` (with git
+   stack if the branch is tracked). If that resolved conflicts or brought in
+   changes that interact with this one, review the result and rerun the
+   relevant tests as in steps 2–5.
+3. Fast-forward `<target>` to the branch: no merge commit, no squash. If
+   `<target>` is checked out in a worktree (for `main`, the main checkout), run
+   `git merge --ff-only` there, and stop and ask if that worktree has
+   uncommitted changes. Otherwise use `git fetch . <branch>:<target>`, which
+   also refuses anything but a fast-forward.
+4. Push `<target>`, never forcing: with git stack if `<target>` is tracked,
+   otherwise `git push origin <target>`. If the remote moved, repeat from 2. If
+   branch protection or a required check rejects the push, stop and report;
+   don't bypass it.
+5. With git stack, move the branch's dependents, and those of `<target>` if
+   tracked, onto the updated `<target>`. Remove the worktree you created for
+   the branch, keeping the branch.
