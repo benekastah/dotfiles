@@ -1,6 +1,6 @@
 ---
 name: update-dotfiles
-description: Sync the user's dotfiles (a bare repo whose work tree is $HOME). Commit the general changes made in $HOME, move machine-specific ones into the local files kept out of the repo, pull the remote's changes, then push. Use when the user asks to update, sync, save or push their dotfiles.
+description: Sync the user's dotfiles (a bare repo whose work tree is $HOME). Commit the general changes made in $HOME, move machine-specific ones into the local files kept out of the repo, pull the remote's changes, then push. Use when the user asks to update, sync, save or push their dotfiles. With an argument, first implements that change to the dotfiles.
 ---
 
 # Update dotfiles
@@ -9,6 +9,19 @@ The dotfiles are a bare repo at `~/.dotfiles` whose work tree is `$HOME`. `confi
 (a function in zsh and fish); where it isn't defined, use
 `git --git-dir=$HOME/.dotfiles --work-tree=$HOME`. Run it from `$HOME` (in a subshell) so paths
 are relative to the work tree. `~/.github/README.md` explains the repo; read it first.
+
+## With an argument: make a change first
+
+An argument is a change the user wants made to the dotfiles, e.g.
+`/update-dotfiles use starship in fish too`. Implement it with `implement`, then
+sync as below.
+
+- If the work tree has no uncommitted changes, pull first (step 2), so the
+  change is made on current files.
+- Work in `$HOME` on `main`: the dotfiles have no worktrees, stacks or PRs, so
+  skip those parts of `implement`.
+- The follow-up for `implement`'s review loop is the rest of this skill: commit,
+  pull and push. Making the request this way authorizes that push.
 
 ## 1. Commit what's general, keep what's local out
 
