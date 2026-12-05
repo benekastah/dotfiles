@@ -29,6 +29,8 @@ fish_add_path --global --path --move ~/bin ~/.local/bin ~/.npm-global/bin $PNPM_
 set -gx CLAUDE_CONFIG_DIR ~/.config/claude
 
 if status is-interactive
+    set -gx GIT_STACK_PROFILE 1
+
     alias ll 'ls -alF'
     alias la 'ls -A'
 

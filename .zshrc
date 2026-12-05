@@ -44,5 +44,7 @@ if [[ -n $SSH_AUTH_SOCK && $SSH_AUTH_SOCK != "$sock" ]]; then
 fi
 unset sock
 
+export GIT_STACK_PROFILE=1
+
 # What's true of this machine alone.
 [[ -f $HOME/.zshrc.local ]] && . "$HOME/.zshrc.local"
